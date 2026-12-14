@@ -1,0 +1,2 @@
+# Telnet Fireplace has no third-party dependencies.
+# It only needs Python 3.10+ and its standard library.

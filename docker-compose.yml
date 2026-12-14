@@ -1,0 +1,14 @@
+services:
+  fireplace:
+    build: .
+    image: fireplace-telnet:latest
+    container_name: fireplace
+    restart: unless-stopped
+    ports:
+      - "2424:2323"          # host:container – telnet <host> 2424
+    environment:
+      - FIREPLACE_MAX_CLIENTS=10
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 2.0

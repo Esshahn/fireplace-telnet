@@ -5,6 +5,10 @@ Telnet Fireplace – ein Feuer fürs Terminal.
   python3 fireplace.py                 # lokal im eigenen Terminal abspielen
   python3 fireplace.py --serve 2323    # als Telnet-Server (telnet localhost 2323)
 
+Umgebungsvariablen (Server):
+  FIREPLACE_PORT          Port, falls --serve ohne Angabe (Standard 2323)
+  FIREPLACE_MAX_CLIENTS   maximale gleichzeitige Verbindungen (Standard 10)
+
 Tasten während der Wiedergabe:
   q   beenden (auch Ctrl-C)
 
@@ -18,7 +22,7 @@ import random
 import sys
 import time
 
-FPS = 20
+FPS = 15
 
 # ---------------------------------------------------------------------------
 # Farben
@@ -647,9 +651,31 @@ class TelnetParser:
         return bytes(out)
 
 
+MAX_CLIENTS = int(os.environ.get("FIREPLACE_MAX_CLIENTS", "10"))
+_clients = 0
+
+
 async def handle_client(reader, writer):
+    global _clients
     peer = writer.get_extra_info("peername")
-    print(f"connect {peer}", flush=True)
+    if _clients >= MAX_CLIENTS:
+        print(f"reject {peer} (full: {_clients}/{MAX_CLIENTS})", flush=True)
+        try:
+            writer.write(b"\r\nThe fireplace is full right now. Please come back later.\r\n")
+            await writer.drain()
+            writer.close()
+        except Exception:
+            pass
+        return
+    _clients += 1
+    try:
+        await _session(reader, writer, peer)
+    finally:
+        _clients -= 1
+
+
+async def _session(reader, writer, peer):
+    print(f"connect {peer} ({_clients}/{MAX_CLIENTS})", flush=True)
     writer.write(bytes([IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, NAWS]))
     await writer.drain()
 
@@ -749,7 +775,9 @@ def play_local():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Telnet Fireplace")
-    ap.add_argument("--serve", type=int, metavar="PORT", help="als Telnet-Server starten")
+    ap.add_argument("--serve", type=int, metavar="PORT", nargs="?",
+                    const=int(os.environ.get("FIREPLACE_PORT", "2323")),
+                    help="als Telnet-Server starten (Standard-Port: $FIREPLACE_PORT oder 2323)")
     args = ap.parse_args()
     if args.serve:
         try:
