@@ -424,7 +424,16 @@ class Scene:
         self.static = self._build_static()
         self.brick = self._build_bricks()
         self.log_r = max(1.6, self.fire.half * 0.11)
+        # Holzscheite bewegen sich nie: Geometrie einmal berechnen und zwischenspeichern
+        fw, fh = self.fire.w, self.fire.h
+        self.logmask = [[self._log_mask_calc(px, py) for px in range(fw)] for py in range(fh)]
         self.light = 0.0
+        # angezeigte Wandfarbe pro Pixel; wird zeilenweise im Wechsel aktualisiert
+        self.wall_shown = [[None] * fw for _ in range(fh)]
+        self.wall_phase = 0
+        for a in ("lx_s", "ly_s", "lx", "ly", "light_q"):
+            if hasattr(self, a):
+                delattr(self, a)
         self.prev_frame = None
 
     def _build_bricks(self):
@@ -454,7 +463,7 @@ class Scene:
         """Kein Rahmen mehr: jede Zelle gehört zum Feuer."""
         return [[None] * self.cols for _ in range(self.rows - 1)]
 
-    def _log_mask(self, px, py):
+    def _log_mask_calc(self, px, py):
         """Holzscheite unten in der Mitte (Pixelkoordinaten). Liefert (d, u) oder None."""
         f = self.fire
         base = f.h - 1
@@ -488,14 +497,22 @@ class Scene:
                     tot += v
                     sx += v * x
                     sy += v * y
-        if tot > 0:
-            self.lx, self.ly = sx / tot, sy / tot
-        else:
-            self.lx, self.ly = f.cx, f.h * 0.8
+        tx, ty = (sx / tot, sy / tot) if tot > 0 else (f.cx, f.h * 0.8)
+        # Schwerpunkt geglättet und auf ganze Pixel gerastert: der Lichtkegel wandert ruhig mit,
+        # statt die Wand in jedem Bild neu zu dithern (spart viel Bandbreite)
+        if not hasattr(self, "lx_s"):
+            self.lx_s, self.ly_s = tx, ty
+        self.lx_s += (tx - self.lx_s) * 0.12
+        self.ly_s += (ty - self.ly_s) * 0.12
+        # Hysterese: Lichtkegel springt erst nach 3 Pixeln Abweichung weiter
+        if not hasattr(self, "lx") or abs(self.lx_s - self.lx) >= 3 or abs(self.ly_s - self.ly) >= 3:
+            self.lx, self.ly = round(self.lx_s), round(self.ly_s)
         # normiert auf die Feuergröße, geglättet: reagiert, ohne zu zappeln
         target = min(1.3, tot / max(1.0, f.half * f.flame_h * 0.12))
-        self.light += (target - self.light) * 0.35
-        self.light_q = round(self.light * 24) / 24
+        self.light += (target - self.light) * 0.18
+        # Hysterese: Helligkeitsstufe wechselt erst bei deutlicher Änderung
+        if not hasattr(self, "light_q") or abs(self.light - self.light_q) > 0.08:
+            self.light_q = round(self.light * 12) / 12
         self.lr = max(f.half * 1.6, f.flame_h * 0.9)   # Reichweite des Lichts
 
     def _bg(self, px, py):
@@ -517,10 +534,21 @@ class Scene:
         a, b, f = FIRE_DITHER[min(255, int(h * 255))]
         return b if f > BAYER4[py & 3][px & 3] / 16.0 else a
 
+    def _log_mask(self, px, py):
+        if 0 <= py < self.fire.h and 0 <= px < self.fire.w:
+            return self.logmask[py][px]
+        return None
+
     def cells(self):
         """Berechnet das aktuelle Bild als Liste von Zeilen mit (fg, bg, char)."""
         fire = self.fire
         self._update_light()
+        logmask = self.logmask
+        heat = fire.heat
+        sparks = fire.spark_px
+        wall = self.wall_shown
+        self.wall_phase = (self.wall_phase + 1) & 3
+        phase = self.wall_phase
         grid = []
         for y in range(self.rows - 1):
             row = []
@@ -529,8 +557,12 @@ class Scene:
                 py_top = (y - self.oy) * 2
                 cols = []
                 for py in (py_top, py_top + 1):
-                    lm = self._log_mask(px, py)
-                    h = fire.pixel(px, py)
+                    lm = logmask[py][px]
+                    h = heat[py][px]
+                    if sparks:
+                        sp = sparks.get((px, py))
+                        if sp is not None and sp > h:
+                            h = sp
                     if lm is not None:
                         d, u = lm
                         # verkohltes Holz mit glühenden Rissen; mittig unten liegt die Hauptglut
@@ -552,7 +584,11 @@ class Scene:
                         # Rückwand, vom Feuer beleuchtet; schwache Flammenränder darüber
                         c = self._fire_idx(h, px, py) if h > 0.05 else BLACK
                         if c == BLACK:
-                            c = self._bg(px, py)
+                            # Licht ändert sich -> nur jede 4. Zeile pro Bild neu (sanftes Überblenden)
+                            c = wall[py][px]
+                            if c is None or (y & 3) == phase:
+                                c = self._bg(px, py)
+                                wall[py][px] = c
                     else:
                         c = self._fire_idx(h, px, py)
                     cols.append(c)
@@ -568,29 +604,45 @@ class Scene:
         grid = self.cells()
         prev = None if full else self.prev_frame
         out = []
-        last = None
+        cur_fg = cur_bg = None
         for y, row in enumerate(grid):
             prow = prev[y] if prev else None
-            x = 0
             n = len(row)
+            x = 0
+            cx = -1                       # Spalte, an der der Cursor gerade steht (-1 = unbekannt)
             while x < n:
                 if prow is not None and row[x] == prow[x]:
                     x += 1
                     continue
-                # Lauf geänderter Zeichen
-                out.append(f"\x1b[{y + 1};{x + 1}H")
-                while x < n and (prow is None or row[x] != prow[x]):
-                    fg, bg, ch = row[x]
-                    key = (fg, bg) if ch != " " else (None, bg)
-                    if key != last:
-                        out.append(sgr(fg if ch != " " else bg, bg))
-                        last = key
+                # kurze Lücken lieber überschreiben als den Cursor neu zu setzen
+                if cx < 0 or x - cx > 3:
+                    out.append(f"\x1b[{y + 1};{x + 1}H")
+                    start = x
+                else:
+                    start = cx
+                for i in range(start, x + 1):
+                    fg, bg, ch = row[i]
+                    if ch == " ":
+                        if bg != cur_bg:
+                            out.append(f"\x1b[48;5;{bg}m")
+                            cur_bg = bg
+                    else:
+                        if fg != cur_fg and bg != cur_bg:
+                            out.append(f"\x1b[38;5;{fg};48;5;{bg}m")
+                        elif fg != cur_fg:
+                            out.append(f"\x1b[38;5;{fg}m")
+                        elif bg != cur_bg:
+                            out.append(f"\x1b[48;5;{bg}m")
+                        cur_fg, cur_bg = fg, bg
                     out.append(ch)
-                    x += 1
+                x += 1
+                cx = x
         if prev is None:
             label = "telnet fireplace.awsm.de"
             col = max(1, (self.cols - len(label)) // 2 + 1)
             out.append(f"\x1b[{self.rows};1H\x1b[0m\x1b[2K\x1b[{self.rows};{col}H\x1b[2m{label}\x1b[0m")
+        elif out:
+            out.append("\x1b[0m")
         self.prev_frame = grid
         return "".join(out)
 
@@ -713,7 +765,9 @@ async def _session(reader, writer, peer):
                 scene.resize(cols, rows)
                 writer.write(b"\x1b[0m\x1b[2J")
             scene.fire.step(frame_dt)
-            writer.write(scene.frame().encode("utf-8"))
+            # Leitung zu langsam? Dann dieses Bild auslassen statt es aufzustauen
+            if writer.transport.get_write_buffer_size() < 48 * 1024:
+                writer.write(scene.frame().encode("utf-8"))
             await writer.drain()
             await asyncio.sleep(max(0, frame_dt - (time.monotonic() - t0)))
     except (ConnectionError, OSError):
