@@ -704,7 +704,31 @@ class TelnetParser:
 
 
 MAX_CLIENTS = int(os.environ.get("FIREPLACE_MAX_CLIENTS", "10"))
+STALL_TIMEOUT = 10.0      # Sekunden: so lange darf ein Client nichts abnehmen
+HANDSHAKE_TIMEOUT = 10.0  # Sekunden: so lange warten wir auf eine Telnet-Antwort
 _clients = 0
+
+
+def _tune_socket(writer):
+    """TCP-Keepalive, damit verschwundene Gegenstellen erkannt werden."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        import socket as _s
+        sock.setsockopt(_s.SOL_SOCKET, _s.SO_KEEPALIVE, 1)
+        for name, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            if hasattr(_s, name):
+                sock.setsockopt(_s.IPPROTO_TCP, getattr(_s, name), val)
+        if hasattr(_s, "TCP_USER_TIMEOUT"):
+            sock.setsockopt(_s.IPPROTO_TCP, _s.TCP_USER_TIMEOUT, int(STALL_TIMEOUT * 1000))
+    except OSError:
+        pass
+
+
+async def _drain(writer, timeout=STALL_TIMEOUT):
+    """drain() mit Zeitlimit — ein Client, der nicht mehr liest, blockiert sonst ewig."""
+    await asyncio.wait_for(writer.drain(), timeout)
 
 
 async def handle_client(reader, writer):
@@ -714,25 +738,30 @@ async def handle_client(reader, writer):
         print(f"reject {peer} (full: {_clients}/{MAX_CLIENTS})", flush=True)
         try:
             writer.write(b"\r\nThe fireplace is full right now. Please come back later.\r\n")
-            await writer.drain()
+            await _drain(writer, 3)
             writer.close()
         except Exception:
-            pass
+            writer.transport.abort()
         return
     _clients += 1
+    _tune_socket(writer)
     try:
         await _session(reader, writer, peer)
+    except Exception as e:
+        print(f"error {peer}: {e!r}", flush=True)
     finally:
         _clients -= 1
+        if not writer.transport.is_closing():
+            writer.transport.abort()
 
 
 async def _session(reader, writer, peer):
     print(f"connect {peer} ({_clients}/{MAX_CLIENTS})", flush=True)
     writer.write(bytes([IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, NAWS]))
-    await writer.drain()
+    await _drain(writer)
 
     parser = TelnetParser()
-    state = {"quit": False, "size": (80, 24)}
+    state = {"quit": False, "size": (80, 24), "telnet": False}
 
     async def reader_task():
         try:
@@ -741,6 +770,8 @@ async def _session(reader, writer, peer):
                 if not data:
                     state["quit"] = True
                     break
+                if IAC in data:
+                    state["telnet"] = True
                 payload = parser.feed(data)
                 if parser.size:
                     state["size"] = parser.size
@@ -757,8 +788,14 @@ async def _session(reader, writer, peer):
     scene = Scene(cols, rows)
     writer.write(b"\x1b[?25l\x1b[2J")
     frame_dt = 1.0 / FPS
+    t_start = time.monotonic()
+    reason = "bye"
     try:
         while not state["quit"]:
+            # Kein Telnet-Client (Portscanner, Bots)? Dann Platz freigeben.
+            if not state["telnet"] and time.monotonic() - t_start > HANDSHAKE_TIMEOUT:
+                reason = "no telnet negotiation"
+                break
             t0 = time.monotonic()
             if state["size"] != (cols, rows):
                 cols, rows = state["size"]
@@ -768,19 +805,22 @@ async def _session(reader, writer, peer):
             # Leitung zu langsam? Dann dieses Bild auslassen statt es aufzustauen
             if writer.transport.get_write_buffer_size() < 48 * 1024:
                 writer.write(scene.frame().encode("utf-8"))
-            await writer.drain()
+            await _drain(writer)
             await asyncio.sleep(max(0, frame_dt - (time.monotonic() - t0)))
+    except asyncio.TimeoutError:
+        reason = "stalled"
     except (ConnectionError, OSError):
-        pass
+        reason = "connection lost"
     finally:
+        rt.cancel()
         try:
-            writer.write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25hStay warm. Bye!\r\n")
-            await writer.drain()
+            if reason in ("bye", "no telnet negotiation"):
+                writer.write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25hStay warm. Bye!\r\n")
+                await _drain(writer, 2)
             writer.close()
         except Exception:
-            pass
-        rt.cancel()
-        print(f"disconnect {peer}", flush=True)
+            writer.transport.abort()
+        print(f"disconnect {peer} ({reason})", flush=True)
 
 
 async def serve(port):
