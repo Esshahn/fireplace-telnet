@@ -8,6 +8,7 @@ Telnet Fireplace – ein Feuer fürs Terminal.
 Umgebungsvariablen (Server):
   FIREPLACE_PORT          Port, falls --serve ohne Angabe (Standard 2323)
   FIREPLACE_MAX_CLIENTS   maximale gleichzeitige Verbindungen (Standard 10)
+  FIREPLACE_MAX_MINUTES   nach so vielen Minuten brennt das Feuer herunter (Standard 180, 0 = nie)
 
 Tasten während der Wiedergabe:
   q   beenden (auch Ctrl-C)
@@ -602,49 +603,54 @@ class Scene:
     def frame(self, full=False):
         """ANSI-Ausgabe. Ohne full werden nur geänderte Zeichen gesendet."""
         grid = self.cells()
-        prev = None if full else self.prev_frame
-        out = []
-        cur_fg = cur_bg = None
-        for y, row in enumerate(grid):
-            prow = prev[y] if prev else None
-            n = len(row)
-            x = 0
-            cx = -1                       # Spalte, an der der Cursor gerade steht (-1 = unbekannt)
-            while x < n:
-                if prow is not None and row[x] == prow[x]:
-                    x += 1
-                    continue
-                # kurze Lücken lieber überschreiben als den Cursor neu zu setzen
-                if cx < 0 or x - cx > 3:
-                    out.append(f"\x1b[{y + 1};{x + 1}H")
-                    start = x
-                else:
-                    start = cx
-                for i in range(start, x + 1):
-                    fg, bg, ch = row[i]
-                    if ch == " ":
-                        if bg != cur_bg:
-                            out.append(f"\x1b[48;5;{bg}m")
-                            cur_bg = bg
-                    else:
-                        if fg != cur_fg and bg != cur_bg:
-                            out.append(f"\x1b[38;5;{fg};48;5;{bg}m")
-                        elif fg != cur_fg:
-                            out.append(f"\x1b[38;5;{fg}m")
-                        elif bg != cur_bg:
-                            out.append(f"\x1b[48;5;{bg}m")
-                        cur_fg, cur_bg = fg, bg
-                    out.append(ch)
-                x += 1
-                cx = x
-        if prev is None:
-            label = "telnet fireplace.awsm.de"
-            col = max(1, (self.cols - len(label)) // 2 + 1)
-            out.append(f"\x1b[{self.rows};1H\x1b[0m\x1b[2K\x1b[{self.rows};{col}H\x1b[2m{label}\x1b[0m")
-        elif out:
-            out.append("\x1b[0m")
+        out = encode(grid, None if full else self.prev_frame, self.cols, self.rows)
         self.prev_frame = grid
-        return "".join(out)
+        return out
+
+
+def encode(grid, prev, cols, rows):
+    """Wandelt ein Bild in ANSI um; mit prev nur die Änderungen gegenüber prev."""
+    out = []
+    cur_fg = cur_bg = None
+    for y, row in enumerate(grid):
+        prow = prev[y] if prev else None
+        n = len(row)
+        x = 0
+        cx = -1                       # Spalte, an der der Cursor gerade steht (-1 = unbekannt)
+        while x < n:
+            if prow is not None and row[x] == prow[x]:
+                x += 1
+                continue
+            # kurze Lücken lieber überschreiben als den Cursor neu zu setzen
+            if cx < 0 or x - cx > 3:
+                out.append(f"\x1b[{y + 1};{x + 1}H")
+                start = x
+            else:
+                start = cx
+            for i in range(start, x + 1):
+                fg, bg, ch = row[i]
+                if ch == " ":
+                    if bg != cur_bg:
+                        out.append(f"\x1b[48;5;{bg}m")
+                        cur_bg = bg
+                else:
+                    if fg != cur_fg and bg != cur_bg:
+                        out.append(f"\x1b[38;5;{fg};48;5;{bg}m")
+                    elif fg != cur_fg:
+                        out.append(f"\x1b[38;5;{fg}m")
+                    elif bg != cur_bg:
+                        out.append(f"\x1b[48;5;{bg}m")
+                    cur_fg, cur_bg = fg, bg
+                out.append(ch)
+            x += 1
+            cx = x
+    if prev is None:
+        label = "telnet fireplace.awsm.de"
+        col = max(1, (cols - len(label)) // 2 + 1)
+        out.append(f"\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[{rows};{col}H\x1b[2m{label}\x1b[0m")
+    elif out:
+        out.append("\x1b[0m")
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +761,86 @@ async def handle_client(reader, writer):
             writer.transport.abort()
 
 
+BUF_LIMIT = 48 * 1024     # Bytes im Sendepuffer, ab denen Bilder ausgelassen werden
+MAX_MINUTES = float(os.environ.get("FIREPLACE_MAX_MINUTES", "180"))  # 0 = unbegrenzt
+
+
+class Viewer:
+    def __init__(self, writer):
+        self.writer = writer
+        self.needs_full = True     # nächstes Bild komplett senden
+        self.stall_since = None
+        self.dead = None           # Grund, falls die Verbindung aufgegeben wurde
+
+
+class Hearth:
+    """Ein Feuer pro Fenstergröße — alle Zuschauer mit dieser Größe sehen dasselbe.
+
+    Simulation und Bildaufbau laufen nur einmal pro Bild, egal wie viele zuschauen.
+    """
+    hearths = {}
+
+    def __init__(self, size):
+        self.size = size
+        self.scene = Scene(*size)
+        self.viewers = set()
+        self.task = None
+
+    @classmethod
+    def join(cls, size, viewer):
+        h = cls.hearths.get(size)
+        if h is None:
+            h = cls.hearths[size] = Hearth(size)
+        viewer.needs_full = True
+        h.viewers.add(viewer)
+        if h.task is None:
+            h.task = asyncio.create_task(h._run())
+        return h
+
+    def leave(self, viewer):
+        self.viewers.discard(viewer)
+
+    async def _run(self):
+        dt = 1.0 / FPS
+        cols, rows = self.size
+        prev = None
+        try:
+            while self.viewers:
+                t0 = time.monotonic()
+                self.scene.fire.step(dt)
+                grid = self.scene.cells()
+                delta = encode(grid, prev, cols, rows).encode("utf-8") if prev else None
+                full = None
+                now = time.monotonic()
+                for v in list(self.viewers):
+                    tr = v.writer.transport
+                    if tr.is_closing():
+                        v.dead = v.dead or "connection lost"
+                        continue
+                    if tr.get_write_buffer_size() >= BUF_LIMIT:
+                        # Leitung zu langsam: Bild auslassen, danach neu synchronisieren
+                        v.needs_full = True
+                        if v.stall_since is None:
+                            v.stall_since = now
+                        elif now - v.stall_since > STALL_TIMEOUT:
+                            v.dead = "stalled"
+                        continue
+                    v.stall_since = None
+                    if v.needs_full or delta is None:
+                        if full is None:
+                            full = encode(grid, None, cols, rows).encode("utf-8")
+                        v.writer.write(full)
+                        v.needs_full = False
+                    elif delta:
+                        v.writer.write(delta)
+                prev = grid
+                await asyncio.sleep(max(0.0, dt - (time.monotonic() - t0)))
+        finally:
+            self.task = None
+            if Hearth.hearths.get(self.size) is self:
+                del Hearth.hearths[self.size]
+
+
 async def _session(reader, writer, peer):
     print(f"connect {peer} ({_clients}/{MAX_CLIENTS})", flush=True)
     writer.write(bytes([IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, NAWS]))
@@ -769,6 +855,7 @@ async def _session(reader, writer, peer):
                 data = await reader.read(256)
                 if not data:
                     state["quit"] = True
+                    state["eof"] = True
                     break
                 if IAC in data:
                     state["telnet"] = True
@@ -784,37 +871,41 @@ async def _session(reader, writer, peer):
     rt = asyncio.create_task(reader_task())
     await asyncio.sleep(0.3)  # kurz auf NAWS warten
 
-    cols, rows = state["size"]
-    scene = Scene(cols, rows)
+    viewer = Viewer(writer)
+    size = state["size"]
     writer.write(b"\x1b[?25l\x1b[2J")
-    frame_dt = 1.0 / FPS
+    hearth = Hearth.join(size, viewer)
     t_start = time.monotonic()
     reason = "bye"
     try:
         while not state["quit"]:
+            await asyncio.sleep(0.2)
+            elapsed = time.monotonic() - t_start
             # Kein Telnet-Client (Portscanner, Bots)? Dann Platz freigeben.
-            if not state["telnet"] and time.monotonic() - t_start > HANDSHAKE_TIMEOUT:
+            if not state["telnet"] and elapsed > HANDSHAKE_TIMEOUT:
                 reason = "no telnet negotiation"
                 break
-            t0 = time.monotonic()
-            if state["size"] != (cols, rows):
-                cols, rows = state["size"]
-                scene.resize(cols, rows)
+            if MAX_MINUTES and elapsed > MAX_MINUTES * 60:
+                reason = "burned down"
+                break
+            if viewer.dead:
+                reason = viewer.dead
+                break
+        if state.get("eof"):
+            reason = "closed by client"
+            if state["size"] != size:
+                hearth.leave(viewer)
+                size = state["size"]
                 writer.write(b"\x1b[0m\x1b[2J")
-            scene.fire.step(frame_dt)
-            # Leitung zu langsam? Dann dieses Bild auslassen statt es aufzustauen
-            if writer.transport.get_write_buffer_size() < 48 * 1024:
-                writer.write(scene.frame().encode("utf-8"))
-            await _drain(writer)
-            await asyncio.sleep(max(0, frame_dt - (time.monotonic() - t0)))
-    except asyncio.TimeoutError:
-        reason = "stalled"
-    except (ConnectionError, OSError):
-        reason = "connection lost"
+                hearth = Hearth.join(size, viewer)
     finally:
+        hearth.leave(viewer)
         rt.cancel()
         try:
-            if reason in ("bye", "no telnet negotiation"):
+            if reason == "burned down":
+                writer.write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25hThe fire has burned down. Reconnect to rekindle it.\r\n")
+                await _drain(writer, 2)
+            elif reason in ("bye", "no telnet negotiation"):
                 writer.write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25hStay warm. Bye!\r\n")
                 await _drain(writer, 2)
             writer.close()

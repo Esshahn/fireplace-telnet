@@ -56,7 +56,8 @@ repo's `docker-compose.yml`.
 | Environment variable    | Default | Description                                   |
 |-------------------------|---------|-----------------------------------------------|
 | `FIREPLACE_PORT`        | `2323`  | Port used by `--serve` when no port is given  |
-| `FIREPLACE_MAX_CLIENTS` | `10`    | Max. simultaneous viewers (each costs CPU)    |
+| `FIREPLACE_MAX_CLIENTS` | `10`    | Max. simultaneous viewers                     |
+| `FIREPLACE_MAX_MINUTES` | `180`   | Session length before the fire burns down (`0` = forever) |
 
 Fine-tuning lives at the top of `fireplace.py`, e.g. `FPS`, `FIRE_RAMP`
 (the flame palette), `WALL_GAIN` (brightness of the back wall).
@@ -80,3 +81,8 @@ Fine-tuning lives at the top of `fireplace.py`, e.g. `FPS`, `FIRE_RAMP`
   with a 4×4 Bayer matrix.
 - The back wall's light is derived from the fire's total heat and centroid each frame.
 
+- The server runs one shared fire per terminal size. Every viewer with the same
+  window size watches the same fire, so additional viewers cost almost no CPU.
+  Slow connections skip frames and get resynchronised with a full frame.
+- Connections that never answer the telnet negotiation (port scanners) or stop
+  reading for 10 seconds are dropped.
